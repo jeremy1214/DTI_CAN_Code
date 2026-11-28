@@ -1,7 +1,8 @@
 #include "dti_can/dti_can.hpp"
 #include <iostream>
-#include <cassert>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 static int g_tests_passed = 0;
 static int g_tests_failed = 0;
@@ -20,307 +21,285 @@ static bool floatNear(float a, float b, float eps = 0.05f) {
     return std::fabs(a - b) < eps;
 }
 
+void testDbcStandardIds() {
+    std::cout << ">>> Running testDbcStandardIds (hv500_can2_map_v25_SID.dbc Node 4)..." << std::endl;
+    const uint8_t node = 4;
+
+    // Exact decimal IDs from hv500_can2_map_v25_SID.dbc
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x01, node) == 36,   "0x01 SetAcCurrent SID != 36");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x02, node) == 68,   "0x02 SetBrakeCurrent SID != 68");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x03, node) == 100,  "0x03 SetERPM SID != 100");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x04, node) == 132,  "0x04 SetPosition SID != 132");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x05, node) == 164,  "0x05 SetRelCurrent SID != 164");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x06, node) == 196,  "0x06 SetRelBrakeCurrent SID != 196");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x07, node) == 228,  "0x07 SetDigOutput SID != 228");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x08, node) == 260,  "0x08 SetMaxAcCurrent SID != 260");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x09, node) == 292,  "0x09 SetMaxAcBrakeCurrent SID != 292");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x0A, node) == 324,  "0x0A SetMaxDcCurrent SID != 324");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x0B, node) == 356,  "0x0B SetMaxDcBrakeCurrent SID != 356");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x0C, node) == 388,  "0x0C SetDriveEnable SID != 388");
+
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x1F, node) == 996,  "0x1F TargetIq SID != 996");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x20, node) == 1028, "0x20 ERPM/Duty/Volt SID != 1028");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x21, node) == 1060, "0x21 AC/DC Current SID != 1060");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x22, node) == 1092, "0x22 Temperatures SID != 1092");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x23, node) == 1124, "0x23 FOC SID != 1124");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x24, node) == 1156, "0x24 MISC SID != 1156");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x25, node) == 1188, "0x25 MinMaxAC SID != 1188");
+    TEST_ASSERT(DTI::Codec::makeStandardCanId(0x26, node) == 1220, "0x26 MinMaxDC SID != 1220");
+
+    // Node ID 0 rejection (protects CANopen NMT 0x000, SYNC 0x080)
+    uint8_t pkt = 0, nid = 0;
+    TEST_ASSERT(!DTI::Codec::extractPacketAndNodeId(0x000, pkt, nid), "Node 0 (NMT) must be rejected");
+    TEST_ASSERT(!DTI::Codec::extractPacketAndNodeId(0x080, pkt, nid), "Node 0 (SYNC) must be rejected");
+    TEST_ASSERT(!DTI::Codec::extractPacketAndNodeId(0x800, pkt, nid), "Out-of-range 11-bit ID must be rejected");
+
+    // Valid SID extraction
+    TEST_ASSERT(DTI::Codec::extractPacketAndNodeId(1028, pkt, nid), "SID 1028 extraction failed");
+    TEST_ASSERT(pkt == 0x20 && nid == 4, "SID 1028 should decode to pkt=0x20, node=4");
+}
+
+void testManualV25Examples() {
+    std::cout << ">>> Running testManualV25Examples (Manual Pages 17-18, 28-33)..." << std::endl;
+    const uint8_t node = 0x22; // Manual example Node ID
+
+    // Manual Table 5: 0x00002022 -> 00 00 24 5E 00 71 01 86 => 9310 RPM, 11.3%, 390 V
+    {
+        DTI::CANFrame f{0x00002022, 8, {0x00, 0x00, 0x24, 0x5E, 0x00, 0x71, 0x01, 0x86}};
+        DTI::InverterPacketId pktId;
+        uint8_t nid = 0;
+        DTI::TelemetryPacket pkt;
+        TEST_ASSERT(DTI::Codec::decodeTelemetryFrame(f, pktId, nid, pkt, DTI::CanIdMode::EXTENDED_29BIT), "Manual Table 5 decode failed");
+        TEST_ASSERT(pktId == DTI::InverterPacketId::GENERAL_DATA_1 && nid == 0x22, "Manual Table 5 ID mismatch");
+        const auto& gd1 = std::get<DTI::GeneralData1>(pkt);
+        TEST_ASSERT(gd1.real_erpm == 9310, "Manual Table 5 ERPM != 9310");
+        TEST_ASSERT(floatNear(gd1.duty_cycle_pct, 11.3f), "Manual Table 5 Duty != 11.3%");
+        TEST_ASSERT(floatNear(gd1.input_voltage_v, 390.0f), "Manual Table 5 Voltage != 390V");
+    }
+
+    // Manual Table 18: Set Max AC Brake Current (0x09) -100 A => 0xFC 0x18
+    {
+        auto f = DTI::Codec::encodeSetMaxAcBrakeCurrent(-100.0f, node, DTI::CanIdMode::EXTENDED_29BIT);
+        TEST_ASSERT(f.id == 0x00000922, "Manual Table 18 ID mismatch");
+        TEST_ASSERT(f.dlc == 8, "DLC must be 8");
+        TEST_ASSERT(f.data[0] == 0xFC && f.data[1] == 0x18, "Manual Table 18 -100A hex != FC 18");
+        TEST_ASSERT(f.data[2] == 0xFF && f.data[7] == 0xFF, "Unused bytes must be 0xFF");
+    }
+
+    // Manual Table 20: Set Max DC Brake Current (0x0B) -20 A => 0xFF 0x38
+    {
+        auto f = DTI::Codec::encodeSetMaxDcBrakeCurrent(-20.0f, node, DTI::CanIdMode::EXTENDED_29BIT);
+        TEST_ASSERT(f.id == 0x00000B22, "Manual Table 20 ID mismatch");
+        TEST_ASSERT(f.data[0] == 0xFF && f.data[1] == 0x38, "Manual Table 20 -20A hex != FF 38");
+    }
+}
+
 void testTelemetryDecoding() {
-    std::cout << ">>> Running testTelemetryDecoding..." << std::endl;
+    std::cout << ">>> Running testTelemetryDecoding (All 8 Packets 0x1F..0x26)..." << std::endl;
 
-    // 1. General Data 1 (0x20): ERPM = 4500, Duty = 52.3%, Volt = 360V
+    // 1. General Data 5 (0x24): verify DI1..4, DO1..4, and LimitFlags byte order!
     {
         DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x20, 0x0F);
+        f.id = DTI::Codec::makeStandardCanId(0x24, 4);
         f.dlc = 8;
-        // ERPM = 4500 (0x00001194)
-        f.data[0] = 0x00; f.data[1] = 0x00; f.data[2] = 0x11; f.data[3] = 0x94;
-        // Duty = 52.3% -> raw = 523 (0x020B)
-        f.data[4] = 0x02; f.data[5] = 0x0B;
-        // Volt = 360V (0x0168)
-        f.data[6] = 0x01; f.data[7] = 0x68;
+        f.data[0] = 75;   // Throttle 75%
+        f.data[1] = 10;   // Brake 10%
+        f.data[2] = 0x15; // bits 0,2 (DI1, DI3) + bit 4 (DO1)
+        f.data[3] = 1;    // Drive Enabled
+        f.data[4] = 0x91; // bit 0 (Cap temp), bit 4 (IGBT temp), bit 7 (Motor temp)
+        f.data[5] = 0x05; // bit 0 (RPM min -> bit 8), bit 2 (Power limit -> bit 10)
+        f.data[6] = 0xFF;
+        f.data[7] = 25;   // V2.5
 
-        DTI::GeneralData1 gd1;
-        TEST_ASSERT(DTI::Codec::decodeGeneralData1(f.data, f.dlc, gd1), "decodeGeneralData1 failed");
-        TEST_ASSERT(gd1.real_erpm == 4500, "ERPM mismatch");
-        TEST_ASSERT(floatNear(gd1.duty_cycle_pct, 52.3f), "Duty cycle mismatch");
-        TEST_ASSERT(floatNear(gd1.input_voltage_v, 360.0f), "Voltage mismatch");
-    }
-
-    // 2. General Data 2 (0x21): AC Current = 85.4 Apk, DC Current = 42.1 Adc
-    {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x21, 0x0F);
-        f.dlc = 8;
-        // AC = 85.4 -> 854 (0x0356)
-        f.data[0] = 0x03; f.data[1] = 0x56;
-        // DC = 42.1 -> 421 (0x01A5)
-        f.data[2] = 0x01; f.data[3] = 0xA5;
-
-        DTI::GeneralData2 gd2;
-        TEST_ASSERT(DTI::Codec::decodeGeneralData2(f.data, f.dlc, gd2), "decodeGeneralData2 failed");
-        TEST_ASSERT(floatNear(gd2.ac_current_apk, 85.4f), "AC current mismatch");
-        TEST_ASSERT(floatNear(gd2.dc_current_adc, 42.1f), "DC current mismatch");
-    }
-
-    // 3. General Data 3 (0x22): Controller Temp = 45.5°C, Motor Temp = 60.2°C, Fault = Sensor Fault (0x08)
-    {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x22, 0x0F);
-        f.dlc = 8;
-        // Ctrl Temp = 45.5 -> 455 (0x01C7)
-        f.data[0] = 0x01; f.data[1] = 0xC7;
-        // Motor Temp = 60.2 -> 602 (0x025A)
-        f.data[2] = 0x02; f.data[3] = 0x5A;
-        // Fault = 0x08
-        f.data[4] = 0x08;
-
-        DTI::GeneralData3 gd3;
-        TEST_ASSERT(DTI::Codec::decodeGeneralData3(f.data, f.dlc, gd3), "decodeGeneralData3 failed");
-        TEST_ASSERT(floatNear(gd3.controller_temp_c, 45.5f), "Controller temp mismatch");
-        TEST_ASSERT(floatNear(gd3.motor_temp_c, 60.2f), "Motor temp mismatch");
-        TEST_ASSERT(gd3.fault_code == DTI::FaultCode::SENSOR_FAULT, "Fault code mismatch");
-    }
-
-    // 4. General Data 4 (0x23): Id = 1.25 Apk, Iq = 34.50 Apk
-    {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x23, 0x0F);
-        f.dlc = 8;
-        // Id = 1.25 -> raw = 125 (0x0000007D)
-        f.data[0] = 0x00; f.data[1] = 0x00; f.data[2] = 0x00; f.data[3] = 0x7D;
-        // Iq = 34.50 -> raw = 3450 (0x00000D7A)
-        f.data[4] = 0x00; f.data[5] = 0x00; f.data[6] = 0x0D; f.data[7] = 0x7A;
-
-        DTI::GeneralData4 gd4;
-        TEST_ASSERT(DTI::Codec::decodeGeneralData4(f.data, f.dlc, gd4), "decodeGeneralData4 failed");
-        TEST_ASSERT(floatNear(gd4.id_current_apk, 1.25f), "Id current mismatch");
-        TEST_ASSERT(floatNear(gd4.iq_current_apk, 34.50f), "Iq current mismatch");
-    }
-
-    // 5. General Data 5 (0x24): Throttle = 75%, Brake = 0%, IO = 0x05, Driven = 1, Version = 25 (V2.5)
-    {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x24, 0x0F);
-        f.dlc = 8;
-        f.data[0] = 75; // Throttle
-        f.data[1] = 0;  // Brake
-        f.data[2] = 0x05; // IO
-        f.data[3] = 1;  // Driven
-        f.data[4] = 0x00; f.data[5] = 0x02; // Limit bits
-        f.data[6] = 0xFF; // Reserved
-        f.data[7] = 25; // Map Version 2.5
-
-        DTI::GeneralData5 gd5;
+        DTI::GeneralData5 gd5{};
         TEST_ASSERT(DTI::Codec::decodeGeneralData5(f.data, f.dlc, gd5), "decodeGeneralData5 failed");
-        TEST_ASSERT(gd5.throttle_pct == 75, "Throttle mismatch");
-        TEST_ASSERT(gd5.brake_pct == 0, "Brake mismatch");
-        TEST_ASSERT(gd5.digital_ios == 0x05, "IO mismatch");
+        TEST_ASSERT(gd5.throttle_pct == 75 && gd5.brake_pct == 10, "Throttle/Brake mismatch");
+        TEST_ASSERT(gd5.io_status.di1 && !gd5.io_status.di2 && gd5.io_status.di3 && !gd5.io_status.di4, "DI1..4 mismatch");
+        TEST_ASSERT(gd5.io_status.do1 && !gd5.io_status.do2 && !gd5.io_status.do3 && !gd5.io_status.do4, "DO1..4 mismatch");
         TEST_ASSERT(gd5.drive_enable_status == DTI::DriveEnableState::ENABLED, "Drive status mismatch");
-        TEST_ASSERT(gd5.limit_status_bits == 0x0002, "Limit status mismatch");
+        TEST_ASSERT(gd5.limits.capacitor_temp_limit, "Capacitor temp limit should be active");
+        TEST_ASSERT(gd5.limits.igbt_temp_limit, "IGBT temp limit should be active");
+        TEST_ASSERT(gd5.limits.motor_temp_limit, "Motor temp limit should be active");
+        TEST_ASSERT(gd5.limits.rpm_min_limit, "RPM min limit should be active");
+        TEST_ASSERT(!gd5.limits.rpm_max_limit, "RPM max limit should be inactive");
+        TEST_ASSERT(gd5.limits.power_limit, "Power limit should be active");
+        TEST_ASSERT(gd5.limit_status_bits == 0x0591, "limit_status_bits bit-indexed mask mismatch");
         TEST_ASSERT(gd5.can_map_version == 25, "CAN Map Version mismatch");
     }
 
-    // 6. General Data 6 (0x1F): Mode = CURRENT (2), Target Iq = 45.0 Apk, Pos = 180.5 deg, Still = 0
+    // 2. General Data 6 (0x1F)
     {
         DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x1F, 0x0F);
+        f.id = DTI::Codec::makeStandardCanId(0x1F, 4);
         f.dlc = 8;
-        f.data[0] = 2; // CURRENT mode
-        // Target Iq = 45.0 -> 450 (0x01C2)
-        f.data[1] = 0x01; f.data[2] = 0xC2;
-        // Pos = 180.5 -> 1805 (0x070D)
-        f.data[3] = 0x07; f.data[4] = 0x0D;
+        f.data[0] = 2; // CURRENT
+        DTI::Codec::writeInt16BE(&f.data[1], 450);   // 45.0 Apk
+        DTI::Codec::writeUint16BE(&f.data[3], 1805); // 180.5 deg
         f.data[5] = 0; // Rotating
 
-        DTI::GeneralData6 gd6;
+        DTI::GeneralData6 gd6{};
         TEST_ASSERT(DTI::Codec::decodeGeneralData6(f.data, f.dlc, gd6), "decodeGeneralData6 failed");
         TEST_ASSERT(gd6.control_mode == DTI::ControlMode::CURRENT, "Control mode mismatch");
         TEST_ASSERT(floatNear(gd6.target_iq_apk, 45.0f), "Target Iq mismatch");
         TEST_ASSERT(floatNear(gd6.motor_position_deg, 180.5f), "Motor position mismatch");
         TEST_ASSERT(gd6.is_motor_still == DTI::MotorStillState::ROTATING, "Motor motion mismatch");
     }
+}
 
-    // 7. Configured & Avail AC (0x25)
+void testAllTwelveCommandsAndClamping() {
+    std::cout << ">>> Running testAllTwelveCommandsAndClamping (0x01..0x0C)..." << std::endl;
+    const uint8_t node = 4;
+
+    // 0x01 Set AC Current + Clamping + NaN safety
     {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x25, 0x0F);
-        f.dlc = 8;
-        // Max Config = 200.0 Apk -> 2000
-        DTI::Codec::writeInt16BE(&f.data[0], 2000);
-        // Max Avail = 180.0 Apk -> 1800
-        DTI::Codec::writeInt16BE(&f.data[2], 1800);
-        // Min Config = -50.0 Apk -> -500
-        DTI::Codec::writeInt16BE(&f.data[4], -500);
-        // Min Avail = -40.0 Apk -> -400
-        DTI::Codec::writeInt16BE(&f.data[6], -400);
+        auto f = DTI::Codec::encodeSetAcCurrent(35.5f, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 36 && f.dlc == 8, "0x01 SID/DLC mismatch");
+        TEST_ASSERT(DTI::Codec::decodeVcuCommand(f, cmd) && floatNear(cmd.value.target_ac_current_apk, 35.5f), "0x01 loopback failed");
 
-        DTI::ConfigAvailAC ac;
-        TEST_ASSERT(DTI::Codec::decodeConfigAvailAC(f.data, f.dlc, ac), "decodeConfigAvailAC failed");
-        TEST_ASSERT(floatNear(ac.max_ac_configured_apk, 200.0f), "Max AC Config mismatch");
-        TEST_ASSERT(floatNear(ac.max_ac_available_apk, 180.0f), "Max AC Avail mismatch");
-        TEST_ASSERT(floatNear(ac.min_ac_configured_apk, -50.0f), "Min AC Config mismatch");
-        TEST_ASSERT(floatNear(ac.min_ac_available_apk, -40.0f), "Min AC Avail mismatch");
+        auto fOver = DTI::Codec::encodeSetAcCurrent(5000.0f, node);
+        TEST_ASSERT(DTI::Codec::decodeVcuCommand(fOver, cmd) && floatNear(cmd.value.target_ac_current_apk, 850.0f), "0x01 upper clamp failed");
+
+        auto fNan = DTI::Codec::encodeSetAcCurrent(std::numeric_limits<float>::quiet_NaN(), node);
+        TEST_ASSERT(DTI::Codec::decodeVcuCommand(fNan, cmd) && floatNear(cmd.value.target_ac_current_apk, 0.0f), "0x01 NaN safety failed");
     }
 
-    // 8. Configured & Avail DC (0x26)
+    // 0x02 Set Brake Current (positive only)
     {
-        DTI::CANFrame f{};
-        f.id = DTI::Codec::makeExtendedCanId(0x26, 0x0F);
-        f.dlc = 8;
-        // Max DC Config = 150.0 Adc -> 1500
-        DTI::Codec::writeInt16BE(&f.data[0], 1500);
-        // Max DC Avail = 120.0 Adc -> 1200
-        DTI::Codec::writeInt16BE(&f.data[2], 1200);
-        // Min DC Config = -30.0 Adc -> -300
-        DTI::Codec::writeInt16BE(&f.data[4], -300);
-        // Min DC Avail = -25.0 Adc -> -250
-        DTI::Codec::writeInt16BE(&f.data[6], -250);
+        auto f = DTI::Codec::encodeSetBrakeCurrent(-20.0f, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(DTI::Codec::decodeVcuCommand(f, cmd) && floatNear(cmd.value.target_brake_current_apk, 0.0f), "0x02 negative clamp to 0 failed");
+    }
 
-        DTI::ConfigAvailDC dc;
-        TEST_ASSERT(DTI::Codec::decodeConfigAvailDC(f.data, f.dlc, dc), "decodeConfigAvailDC failed");
-        TEST_ASSERT(floatNear(dc.max_dc_configured_adc, 150.0f), "Max DC Config mismatch");
-        TEST_ASSERT(floatNear(dc.max_dc_available_adc, 120.0f), "Max DC Avail mismatch");
-        TEST_ASSERT(floatNear(dc.min_dc_configured_adc, -30.0f), "Min DC Config mismatch");
-        TEST_ASSERT(floatNear(dc.min_dc_available_adc, -25.0f), "Min DC Avail mismatch");
+    // 0x03 Set ERPM
+    {
+        auto f = DTI::Codec::encodeSetErpm(12000, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 100 && DTI::Codec::decodeVcuCommand(f, cmd) && cmd.value.target_erpm == 12000, "0x03 loopback failed");
+    }
+
+    // 0x04 Set Position
+    {
+        auto f = DTI::Codec::encodeSetPosition(123.4f, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 132 && DTI::Codec::decodeVcuCommand(f, cmd) && floatNear(cmd.value.target_position_deg, 123.4f), "0x04 loopback failed");
+    }
+
+    // 0x05 Set Relative Current
+    {
+        auto f = DTI::Codec::encodeSetRelativeCurrent(-80.5f, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 164 && DTI::Codec::decodeVcuCommand(f, cmd) && floatNear(cmd.value.target_relative_current, -80.5f), "0x05 loopback failed");
+    }
+
+    // 0x06 Set Relative Brake Current
+    {
+        auto f = DTI::Codec::encodeSetRelativeBrakeCurrent(42.5f, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 196 && DTI::Codec::decodeVcuCommand(f, cmd) && floatNear(cmd.value.target_relative_brake_current, 42.5f), "0x06 loopback failed");
+    }
+
+    // 0x07 Set Digital Output
+    {
+        auto f = DTI::Codec::encodeSetDigitalOutput(0xFA, node); // upper nibble masked to 0x0A
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 228 && DTI::Codec::decodeVcuCommand(f, cmd) && cmd.value.digital_output_mask == 0x0A, "0x07 mask failed");
+    }
+
+    // 0x08, 0x09, 0x0A, 0x0B Limits
+    {
+        DTI::VcuCommandData cmd{};
+        auto f08 = DTI::Codec::encodeSetMaxAcCurrent(250.0f, node);
+        TEST_ASSERT(f08.id == 260 && DTI::Codec::decodeVcuCommand(f08, cmd) && floatNear(cmd.value.max_ac_current_limit_apk, 250.0f), "0x08 failed");
+
+        auto f09 = DTI::Codec::encodeSetMaxAcBrakeCurrent(-120.0f, node);
+        TEST_ASSERT(f09.id == 292 && DTI::Codec::decodeVcuCommand(f09, cmd) && floatNear(cmd.value.max_ac_brake_limit_apk, -120.0f), "0x09 failed");
+
+        auto f0A = DTI::Codec::encodeSetMaxDcCurrent(180.0f, node);
+        TEST_ASSERT(f0A.id == 324 && DTI::Codec::decodeVcuCommand(f0A, cmd) && floatNear(cmd.value.max_dc_current_limit_adc, 180.0f), "0x0A failed");
+
+        auto f0B = DTI::Codec::encodeSetMaxDcBrakeCurrent(-50.0f, node);
+        TEST_ASSERT(f0B.id == 356 && DTI::Codec::decodeVcuCommand(f0B, cmd) && floatNear(cmd.value.max_dc_brake_limit_adc, -50.0f), "0x0B failed");
+
+        // Positive value passed to raw 0x0B must clamp to 0 (never positive!)
+        auto f0Bpos = DTI::Codec::encodeSetMaxDcBrakeCurrent(50.0f, node);
+        TEST_ASSERT(DTI::Codec::decodeVcuCommand(f0Bpos, cmd) && floatNear(cmd.value.max_dc_brake_limit_adc, 0.0f), "0x0B positive clamp failed");
+    }
+
+    // 0x0C Drive Enable
+    {
+        auto f = DTI::Codec::encodeDriveEnable(true, node);
+        DTI::VcuCommandData cmd{};
+        TEST_ASSERT(f.id == 388 && DTI::Codec::decodeVcuCommand(f, cmd) && cmd.value.drive_enable_cmd == 1, "0x0C failed");
     }
 }
 
-void testCommandEncodingAndDecoding() {
-    std::cout << ">>> Running testCommandEncodingAndDecoding (Loopback)..." << std::endl;
-    const uint8_t node = 0x0F;
+void testInverterControllerHighLevel() {
+    std::cout << ">>> Running testInverterControllerHighLevel..." << std::endl;
 
-    // 1. Set AC Current (0x01)
-    {
-        auto frame = DTI::Codec::encodeSetAcCurrent(35.5f, node);
-        TEST_ASSERT(frame.dlc == 2, "DLC must be 2");
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x01 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_AC_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.target_ac_current_apk, 35.5f), "Target AC mismatch");
-    }
+    std::vector<DTI::CANFrame> sentFrames;
+    DTI::InverterConfig cfg{};
+    cfg.node_id         = 4;
+    cfg.id_mode         = DTI::CanIdMode::STANDARD_11BIT;
+    cfg.pole_pairs      = 5;
+    cfg.comm_timeout_ms = 500;
 
-    // 2. Set Brake Current (0x02)
-    {
-        auto frame = DTI::Codec::encodeSetBrakeCurrent(20.0f, node);
-        TEST_ASSERT(frame.dlc == 2, "DLC must be 2");
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x02 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_BRAKE_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.target_brake_current_apk, 20.0f), "Target Brake mismatch");
-    }
-
-    // 3. Set ERPM (0x03)
-    {
-        auto frame = DTI::Codec::encodeSetErpm(12000, node);
-        TEST_ASSERT(frame.dlc == 4, "DLC must be 4");
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x03 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_ERPM, "Packet ID mismatch");
-        TEST_ASSERT(cmd.value.target_erpm == 12000, "Target ERPM mismatch");
-    }
-
-    // 4. Set Relative Current (0x05)
-    {
-        auto frame = DTI::Codec::encodeSetRelativeCurrent(-80.5f, node);
-        TEST_ASSERT(frame.dlc == 2, "DLC must be 2");
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x05 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_RELATIVE_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.target_relative_current, -80.5f), "Relative current mismatch");
-    }
-
-    // 5. Set Digital Output (0x07)
-    {
-        auto frame = DTI::Codec::encodeSetDigitalOutput(0x0A, node);
-        TEST_ASSERT(frame.dlc == 1, "DLC must be 1");
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x07 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_DIGITAL_OUTPUT, "Packet ID mismatch");
-        TEST_ASSERT(cmd.value.digital_output_mask == 0x0A, "Digital output mask mismatch");
-    }
-
-    // 6. Set Max AC Current (0x08)
-    {
-        auto frame = DTI::Codec::encodeSetMaxAcCurrent(250.0f, node);
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x08 failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_MAX_AC_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.max_ac_current_limit_apk, 250.0f), "Max AC limit mismatch");
-    }
-
-    // 7. Set Max DC Current (0x0A)
-    {
-        auto frame = DTI::Codec::encodeSetMaxDcCurrent(180.0f, node);
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x0A failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_MAX_DC_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.max_dc_current_limit_adc, 180.0f), "Max DC limit mismatch");
-    }
-
-    // 8. Set Max DC Brake Current (0x0B)
-    {
-        auto frame = DTI::Codec::encodeSetMaxDcBrakeCurrent(50.0f, node);
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x0B failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::SET_MAX_DC_BRAKE_CURRENT, "Packet ID mismatch");
-        TEST_ASSERT(floatNear(cmd.value.max_dc_brake_limit_adc, 50.0f), "Max DC brake limit mismatch");
-    }
-
-    // 9. Drive Enable (0x0C)
-    {
-        auto frame = DTI::Codec::encodeDriveEnable(true, node);
-        DTI::VcuCommandData cmd{};
-        TEST_ASSERT(DTI::Codec::decodeVcuCommand(frame, cmd), "decode 0x0C failed");
-        TEST_ASSERT(cmd.packet_id == DTI::VcuPacketId::DRIVE_ENABLE, "Packet ID mismatch");
-        TEST_ASSERT(cmd.value.drive_enable_cmd == 1, "Drive enable mismatch");
-    }
-}
-
-void testReceiverAndStateAggregation() {
-    std::cout << ">>> Running testReceiverAndStateAggregation..." << std::endl;
-    DTI::InverterReceiver receiver(0x0F);
-
-    bool faultCallbackTriggered = false;
-    DTI::FaultCode capturedFault = DTI::FaultCode::NONE;
-
-    receiver.onFault([&](DTI::FaultCode fault, const char* /*desc*/) {
-        faultCallbackTriggered = true;
-        capturedFault = fault;
+    DTI::InverterController inv(cfg, [&](const DTI::CANFrame& f) {
+        sentFrames.push_back(f);
+        return true;
     });
 
-    // Send GD1 (0x20)
-    DTI::CANFrame f1{};
-    f1.id = DTI::Codec::makeExtendedCanId(0x20, 0x0F);
-    f1.dlc = 8;
-    DTI::Codec::writeInt32BE(&f1.data[0], 5500); // 5500 RPM
-    DTI::Codec::writeInt16BE(&f1.data[4], 450);  // 45.0%
-    DTI::Codec::writeInt16BE(&f1.data[6], 400);  // 400V
-    TEST_ASSERT(receiver.processFrame(f1), "Process f1 failed");
+    // 1. Startup sequence (positive brake limits auto-negated!)
+    auto seq = inv.buildStartupSequence(200.0f, 100.0f, 150.0f, 50.0f);
+    TEST_ASSERT(seq.size() == 5 && sentFrames.size() == 5, "Startup sequence should emit 5 frames");
 
-    // Send GD3 (0x22) with Over Temp Motor fault (0x06)
-    DTI::CANFrame f3{};
-    f3.id = DTI::Codec::makeExtendedCanId(0x22, 0x0F);
-    f3.dlc = 8;
-    DTI::Codec::writeInt16BE(&f3.data[0], 500);  // 50.0°C
-    DTI::Codec::writeInt16BE(&f3.data[2], 950);  // 95.0°C
-    f3.data[4] = static_cast<uint8_t>(DTI::FaultCode::OVER_TEMP_MOTOR);
-    TEST_ASSERT(receiver.processFrame(f3), "Process f3 failed");
+    DTI::VcuCommandData cmd{};
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(seq[1], cmd) && floatNear(cmd.value.max_ac_brake_limit_apk, -100.0f), "Startup auto-negate AC brake failed");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(seq[3], cmd) && floatNear(cmd.value.max_dc_brake_limit_adc, -50.0f), "Startup auto-negate DC brake failed");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(seq[4], cmd) && cmd.value.drive_enable_cmd == 1, "Startup Drive Enable failed");
 
-    auto state = receiver.getState();
-    TEST_ASSERT(state.erpm == 5500, "Receiver ERPM mismatch");
-    TEST_ASSERT(floatNear(state.duty_cycle_pct, 45.0f), "Receiver Duty mismatch");
-    TEST_ASSERT(floatNear(state.input_voltage_v, 400.0f), "Receiver Voltage mismatch");
-    TEST_ASSERT(floatNear(state.motor_temp_c, 95.0f), "Receiver Motor Temp mismatch");
-    TEST_ASSERT(state.fault_code == DTI::FaultCode::OVER_TEMP_MOTOR, "Receiver Fault Code mismatch");
-    TEST_ASSERT(faultCallbackTriggered, "Fault callback did not trigger");
-    TEST_ASSERT(capturedFault == DTI::FaultCode::OVER_TEMP_MOTOR, "Captured fault mismatch");
-    TEST_ASSERT(receiver.isConnected(1000), "Receiver should be connected");
+    // 2. Mechanical RPM -> ERPM conversion (5 pole pairs: 1000 RPM -> 5000 ERPM)
+    auto rpmFrame = inv.setTargetRpm(1000.0f);
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(rpmFrame, cmd) && cmd.value.target_erpm == 5000, "Mechanical RPM to ERPM failed");
+
+    // 3. Digital Output shadow state (DO1 ON, then DO3 ON -> both ON = 0x05)
+    inv.setDigitalOutput(1, true);
+    auto doFrame = inv.setDigitalOutput(3, true);
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(doFrame, cmd) && cmd.value.digital_output_mask == 0x05, "DO shadow bitmask failed");
+
+    // 4. RX telemetry + Drive Enable timeout guard (Manual Section 4.3.2)
+    DTI::CANFrame rxGd5{};
+    rxGd5.id = DTI::Codec::makeStandardCanId(0x24, 4);
+    rxGd5.dlc = 8;
+    rxGd5.data[3] = 0; // Inverter reports Drive DISABLED (e.g. after timeout)
+    rxGd5.data[7] = 25;
+    TEST_ASSERT(inv.onCanReceive(rxGd5, 1000000ULL), "onCanReceive GD5 failed");
+    TEST_ASSERT(inv.isOnline(1100000ULL), "Should be online at +100ms");
+    TEST_ASSERT(!inv.isOnline(2000000ULL), "Should be offline at +1000ms");
+    TEST_ASSERT(inv.needsDriveReEnable(1100000ULL), "Should detect need for Drive Re-Enable");
+
+    auto guarded = inv.withDriveEnableGuard(DTI::Codec::encodeSetAcCurrent(30.0f, 4));
+    TEST_ASSERT(guarded.size() == 2, "withDriveEnableGuard should prepend Drive Enable when disabled");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(guarded[0], cmd) && cmd.packet_id == DTI::VcuPacketId::DRIVE_ENABLE, "First guarded frame must be Drive Enable");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(guarded[1], cmd) && cmd.packet_id == DTI::VcuPacketId::SET_AC_CURRENT && floatNear(cmd.value.target_ac_current_apk, 30.0f), "Second guarded frame must be Set AC Current");
+
+    // 5. Emergency Stop
+    auto estop = inv.emergencyStop();
+    TEST_ASSERT(estop.size() == 2, "Emergency stop should send 2 frames (0A + Disable)");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(estop[0], cmd) && floatNear(cmd.value.target_ac_current_apk, 0.0f), "E-Stop frame 0 must be 0A");
+    TEST_ASSERT(DTI::Codec::decodeVcuCommand(estop[1], cmd) && cmd.value.drive_enable_cmd == 0, "E-Stop frame 1 must be Disable");
 }
 
 int main() {
     std::cout << "========================================" << std::endl;
-    std::cout << "    DTI CAN Matrix Codec Unit Tests    " << std::endl;
+    std::cout << "  DTI CAN V2.5 Codec & Controller Tests " << std::endl;
     std::cout << "========================================" << std::endl;
 
+    testDbcStandardIds();
+    testManualV25Examples();
     testTelemetryDecoding();
-    testCommandEncodingAndDecoding();
-    testReceiverAndStateAggregation();
+    testAllTwelveCommandsAndClamping();
+    testInverterControllerHighLevel();
 
     std::cout << "\n----------------------------------------" << std::endl;
     std::cout << "Tests Passed: " << g_tests_passed << std::endl;

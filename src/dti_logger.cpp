@@ -19,9 +19,21 @@ static std::string stripExtension(const std::string& path) {
     return path.substr(0, lastDot);
 }
 
+void Logger::stopUnlocked() {
+    if (telemetryFile_.is_open()) {
+        telemetryFile_.flush();
+        telemetryFile_.close();
+    }
+    if (rawCanFile_.is_open()) {
+        rawCanFile_.flush();
+        rawCanFile_.close();
+    }
+    isRunning_ = false;
+}
+
 bool Logger::start(const std::string& baseFilePath, LogMode mode, bool autoFlush) {
     std::lock_guard<std::mutex> lock(mutex_);
-    stop();
+    stopUnlocked();
 
     mode_ = mode;
     autoFlush_ = autoFlush;
@@ -44,7 +56,7 @@ bool Logger::start(const std::string& baseFilePath, LogMode mode, bool autoFlush
         std::string rawPath = (mode == LogMode::BOTH) ? (base + "_raw.csv") : baseFilePath;
         rawCanFile_.open(rawPath, std::ios::out | std::ios::trunc);
         if (!rawCanFile_.is_open()) {
-            telemetryFile_.close();
+            stopUnlocked();
             return false;
         }
         writeRawCanHeader();
@@ -55,15 +67,13 @@ bool Logger::start(const std::string& baseFilePath, LogMode mode, bool autoFlush
 }
 
 void Logger::stop() {
-    if (telemetryFile_.is_open()) {
-        telemetryFile_.flush();
-        telemetryFile_.close();
-    }
-    if (rawCanFile_.is_open()) {
-        rawCanFile_.flush();
-        rawCanFile_.close();
-    }
-    isRunning_ = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopUnlocked();
+}
+
+bool Logger::isRunning() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return isRunning_;
 }
 
 void Logger::flush() {
@@ -157,11 +167,11 @@ void Logger::logState(const InverterState& state) {
     if (autoFlush_) telemetryFile_.flush();
 }
 
-void Logger::logRawFrame(const CANFrame& frame) {
+void Logger::logRawFrame(const CANFrame& frame, uint64_t timestamp_us, CanIdMode mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!isRunning_ || !rawCanFile_.is_open()) return;
 
-    uint64_t ts = frame.timestamp_us;
+    uint64_t ts = timestamp_us;
     if (ts == 0) {
         auto now = std::chrono::steady_clock::now().time_since_epoch();
         ts = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
@@ -171,8 +181,14 @@ void Logger::logRawFrame(const CANFrame& frame) {
 
     uint8_t pktId = 0;
     uint8_t nodeId = 0;
-    Codec::extractPacketAndNodeId(frame.id, pktId, nodeId);
-    const char* pktName = toString(static_cast<InverterPacketId>(pktId));
+    const char* pktName = "Unknown Packet";
+    if (Codec::extractPacketAndNodeId(frame.id, pktId, nodeId, mode)) {
+        if (pktId >= 0x1F && pktId <= 0x26) {
+            pktName = toString(static_cast<InverterPacketId>(pktId));
+        } else if (pktId >= 0x01 && pktId <= 0x0C) {
+            pktName = toString(static_cast<VcuPacketId>(pktId));
+        }
+    }
 
     std::ostringstream ss;
     ss << ts_ms << ","
@@ -202,47 +218,41 @@ std::string Logger::formatDashboard(const InverterState& state) {
     ss << "======================================================================\n";
     ss << "                     DTI INVERTER TELEMETRY MONITOR                   \n";
     ss << "======================================================================\n";
-    ss << " Node ID : 0x" << std::hex << std::uppercase << static_cast<int>(state.node_id) << std::dec
+    ss << " Node ID : " << static_cast<int>(state.node_id)
+       << " (0x" << std::hex << std::uppercase << static_cast<int>(state.node_id) << std::dec << ")"
        << " | Comm Status: " << (state.is_connected ? "ONLINE" : "OFFLINE")
        << " | Mode: " << toString(state.control_mode)
        << " | Version: " << (state.can_map_version / 10) << "." << (state.can_map_version % 10) << "\n";
     ss << "----------------------------------------------------------------------\n";
 
-    // Row 1
     ss << " Electrical RPM   : " << std::setw(8) << state.erpm << " RPM"
        << "  | DC Bus Voltage  : " << std::setw(8) << state.input_voltage_v << " V\n";
 
-    // Row 2
     ss << " PWM Duty Cycle   : " << std::setw(8) << state.duty_cycle_pct << " %  "
        << "  | AC Phase Current: " << std::setw(8) << state.ac_current_apk << " Apk\n";
 
-    // Row 3
     ss << " DC Bus Current   : " << std::setw(8) << state.dc_current_adc << " Adc"
        << "  | Motor Position  : " << std::setw(8) << state.motor_position_deg << " deg\n";
 
-    // Row 4
-    ss << " Inverter Temp    : " << std::setw(8) << state.controller_temp_c << " °C "
-       << "  | Motor Temp      : " << std::setw(8) << state.motor_temp_c << " °C\n";
+    ss << " Inverter Temp    : " << std::setw(8) << state.controller_temp_c << " C  "
+       << "  | Motor Temp      : " << std::setw(8) << state.motor_temp_c << " C\n";
 
-    // Row 5
     ss << std::setprecision(2);
     ss << " FOC Id Current   : " << std::setw(8) << state.id_current_apk << " Apk"
        << "  | FOC Iq Current  : " << std::setw(8) << state.iq_current_apk << " Apk\n";
 
-    // Row 6
     ss << " Target Iq Current: " << std::setw(8) << state.target_iq_apk << " Apk"
        << "  | Motor Motion    : " << (state.is_motor_still == MotorStillState::STILL ? "STILL" : "ROTATING") << "\n";
 
-    // Row 7
     ss << " Throttle / Brake : " << std::setw(3) << static_cast<int>(state.throttle_pct) << "% / "
        << std::setw(3) << static_cast<int>(state.brake_pct) << "%"
        << "  | Drive Enabled   : " << (state.drive_enable_status == DriveEnableState::ENABLED ? "YES (DRIVEN)" : "NO (DISABLED)") << "\n";
 
-    // Row 8
     ss << " Fault Code       : 0x" << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(state.fault_code)
        << " (" << toString(state.fault_code) << ")" << std::dec << std::setfill(' ') << "\n";
 
     ss << " Limits / Derating: 0x" << std::hex << std::setw(4) << std::setfill('0') << state.limit_status_bits
+       << (state.limits.anyActive() ? " [ACTIVE]" : " [NONE]")
        << " | Digital IOs: 0x" << std::setw(2) << static_cast<int>(state.digital_ios) << std::dec << std::setfill(' ') << "\n";
 
     ss << "----------------------------------------------------------------------\n";

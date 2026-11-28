@@ -1,194 +1,181 @@
-# DTI Inverter CAN Codec & Telemetry Logger (C++)
+# DTI Inverter CAN Controller, Codec & Telemetry Library (C++17)
 
-本專案依據 **`DTI_Inverter_VCU_CAN_Matrix_V2.xlsx`** 通訊矩陣規格撰寫，專為電動車控制單元（VCU）、主控電腦、上位機測試台（HIL / Dyno）、儀表顯示軟體或 ROS 節點所設計的高效能 C++ CAN 編解碼與數據記錄函式庫。
+本專案依據 **DTI Inverter CAN Manual V2.5**（HV-500 / HV-550 / HV-850）、**`hv500_can2_map_v25_SID.dbc`** 與 **`DTI_Inverter_VCU_CAN_Matrix_V2.xlsx`** 實作，專為電動車控制單元（VCU）主程式設計，提供高階人性化控制介面與底層 CAN 編解碼功能。
 
 ---
 
 ## 📌 功能特色
 
-1. **完整支援 Matrix V2 所有通訊封包**：
-   - **逆變器遙測接收 (Inverter Telemetry Broadcast)**：包含 8 組狀態封包（`0x1F` ~ `0x26`），完整涵蓋轉速、占空比、母線電壓、相電流、母線電流、功率元件/馬達溫度、故障碼、FOC Id/Iq、油門/煞車百分比、限制旗標等。
-   - **VCU 控制指令發送 (VCU Commands)**：包含 9 組控制封包（`0x01` ~ `0x0C`），支援電流控制、轉速控制、相對電流、回充煞車、開關機使能、DO 輸出與動態電流限額設定。
-2. **外部程式極致易用 (External Integration Ready)**：
-   - **純標準 C++17**：零外部相依性（Zero 3rd-party dependencies），只需標準庫。
-   - **硬體無關 (Hardware-Agnostic)**：不綁死任何 CAN 介面卡，可搭配 **PCAN**、**Kvaser**、**Vector**、**Linux SocketCAN**、**STM32 HAL**、**ESP32** 或 **MCP2515**。
-   - **無狀態解碼 (Stateless Codec)** 與 **聚合狀態接收器 (Thread-safe State Receiver)** 雙層架構。
-3. **多功能數據記錄器 (Telemetry & CAN Logger)**：
-   - **物理量 CSV 記錄 (`Telemetry CSV`)**：自動記錄時間戳、電壓、電流、轉速、溫度、故障碼等工程實體值，可直接使用 Excel、MATLAB 或 Python 繪圖與分析。
-   - **Raw CAN 封包記錄 (`Raw CAN CSV`)**：記錄每個封包的原始 CAN ID、DLC、十六進位 Byte 內容與封包名稱，便於通訊除錯與重播。
-   - **即時終端儀表板 (`Console Monitor`)**：支援在終端機漂亮格式化輸出逆變器全車狀態。
+1. **高階人性化封裝（`DTI::InverterController`）**：
+   - 不需了解 Packet ID、Big-Endian 轉換、縮放倍率、Bitmask 或煞車限流負號規則，即可直接控制逆變器與讀取狀態。
+   - 支援 **Callback 發送模式**（自動呼叫 VCU CAN TX 函式）與 **純回傳 `CANFrame` 模式**（回傳封包交由外部排程發送）。
+   - 內建 **開機序列（`buildStartupSequence`）**、**Timeout 後 Drive Enable 自動恢復（`withDriveEnableGuard`）**、**DO1~DO4 狀態保持**、**急停（`emergencyStop`）** 與 **極對數機械 RPM 自動換算**。
+2. **極簡 VCU 通用 `CANFrame` 格式**：
+   - 直接輸出與接收與 `EM-IVT` / 常見 VCU 驅動一致的 POD 結構，無需額外轉型：
+     ```cpp
+     struct CANFrame {
+         uint32_t id;
+         uint8_t  dlc;
+         uint8_t  data[8];
+     };
+     ```
+3. **完整支援 Manual V2.5 與 SID / EID 雙模式**：
+   - 預設採用 **Standard 11-bit ID (SID)**（符合 `hv500_can2_map_v25_SID.dbc` 與 11-bit CANopen 匯流排格式），並可選切 **Extended 29-bit ID (EID)**。
+   - **VCU 控制指令（`0x01` ~ `0x0C`，共 12 條）**：全數採用 **DLC = 8、未使用位元組填 `0xFF`**（依 Manual Ch.2.4），並內建**上下限 Clamp 與 `NaN` 防護**，避免觸發 `CAN_CMD_ERR (0x09)`。
+   - **逆變器遙測廣播（`0x1F` ~ `0x26`，共 8 組）**：完整解碼轉速、占空比、電壓、AC/DC 電流、IGBT/馬達溫度、故障碼、FOC Id/Iq、油門/煞車、具名 `DigitalIOStatus`（`di1..di4`, `do1..do4`）與 `LimitFlags`（11 項降額限制旗標）。
+4. **純標準 C++17、硬體無關**：
+   - 零第三方相依性，可整合至 PCAN、Kvaser、Linux SocketCAN、CANopen 匯流排或各類 VCU 平台。
+   - 內建選用模組 `DTI::Logger`（Telemetry CSV、Raw CAN CSV、終端即時儀表板）。
 
 ---
 
 ## 📂 專案架構
 
 ```text
-D:\Coding\DTI_CAN_Code\
-├── include\
-│   └── dti_can\
-│       ├── dti_types.hpp        // 資料型態、列舉(ControlMode, FaultCode)、InverterState 定義
-│       ├── dti_codec.hpp        // 核心編解碼器 (純靜態無狀態函式，Big-Endian/Scale 處理)
-│       ├── dti_receiver.hpp     // 狀態聚合接收器 (執行緒安全、超時偵測、Event Callbacks)
-│       ├── dti_logger.hpp       // 數據記錄器 (Telemetry CSV, Raw CAN CSV, 終端儀表板)
-│       └── dti_can.hpp          // Master 主標頭檔
-├── src\
-│   ├── dti_codec.cpp            // 編解碼實作
-│   ├── dti_receiver.cpp         // 接收器實作
-│   └── dti_logger.cpp           // 記錄器實作
-├── examples\
-│   ├── test_codec.cpp           // 全封包單元測試與驗證程式
-│   └── demo_integration.cpp     // 外部程式完整整合範例 (模擬接收、回呼、寫檔)
-├── CMakeLists.txt               // CMake 建置設定
-├── Makefile                     // g++ 快速編譯腳本
-└── README.md                    // 說明手冊
+DTI_CAN_Code/
+├── include/
+│   └── dti_can/
+│       ├── dti_types.hpp        // CANFrame POD、常數、Enum、DigitalIOStatus、LimitFlags、InverterState
+│       ├── dti_codec.hpp        // 底層無狀態編解碼器（SID/EID、Big-Endian、12 條指令 + 8 組遙測）
+│       ├── dti_receiver.hpp     // 執行緒安全遙測聚合器（超時偵測、Fault/Update Callbacks）
+│       ├── dti_controller.hpp   // 【推薦】VCU 高階人性化控制器封裝（InverterController）
+│       ├── dti_logger.hpp       // CSV 數據記錄器與終端儀表板（選用）
+│       └── dti_can.hpp          // 主標頭檔（一次引入全部模組）
+├── src/
+│   ├── dti_codec.cpp
+│   ├── dti_receiver.cpp
+│   ├── dti_controller.cpp
+│   └── dti_logger.cpp
+├── examples/
+│   ├── test_codec.cpp           // 單元測試（含 DBC SID ID、Manual V2.5 範例、86 項驗證）
+│   └── demo_integration.cpp     // VCU 主程式整合範例
+├── CMakeLists.txt
+├── Makefile
+└── README.md
 ```
 
 ---
 
-## 📊 CAN Matrix 通訊協定規格整理
+## 📊 CAN 通訊協定規格（Manual V2.5）
 
-### 1. CAN ID 格式
-DTI Inverter 採用 CAN 2.0B 29-bit 延伸訊框（Extended Frame）：
-- **CAN ID 結構**：`(Packet_ID << 8) | Node_ID`
-- **預設 Node ID**：`0x0F`（可於 DTI CAN Tool 中設定）。
-- **位元組順序 (Endianness)**：**Big-Endian**（高位元先送，Motorola 格式）。
+### 1. CAN ID 編址格式
+- **Standard 11-bit ID (SID，預設)**：
+  - `CAN_ID = (Packet_ID << 5) | (Node_ID & 0x1F)`
+  - 有效 Node ID：`1 ~ 30`（預設 `4`，對應 DBC），廣播：`31 (0x1F)`，`0` 會被拒絕（同時防止誤收 CANopen NMT `0x000` / SYNC `0x080`）。
+- **Extended 29-bit ID (EID，可切換)**：
+  - `CAN_ID = (Packet_ID << 8) | (Node_ID & 0xFF)`
+  - 有效 Node ID：`1 ~ 254`，廣播：`255 (0xFF)`，`0` 會被拒絕。
+- **位元組順序**：**Big-Endian (Motorola)**；所有傳送封包皆為 **8 Bytes**，未使用位元組填 `0xFF`。
 
----
-
-### 2. 逆變器廣播遙測 (Inverter Tx Telemetry)
-
-| Packet ID | 訊息名稱 | 週期 | DLC | 訊號名稱 | Byte 位址 | 型態 | 解析度 (Scale) | 單位 | 說明 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`0x1F`** | General Data 6 | 20 ms | 8 | Control_Mode | Byte 0 | uint8 | 1 | Enum | 1:SPEED, 2:CURRENT, 3:CURRENT_BRAKE, 4:POS, 7:NONE |
-| | | | | Target_Iq | Bytes 1-2 | int16 | 10 | Apk | 目標 Iq 電流（實際值 = Raw / 10） |
-| | | | | Motor_Position | Bytes 3-4 | uint16 | 10 | deg | 馬達角度（0 ~ 359 度） |
-| | | | | isMotorStill | Byte 5 | uint8 | 1 | Enum | 1: 靜止 (Still), 0: 旋轉 (Rotating) |
-| **`0x20`** | General Data 1 | 10 ms | 8 | Real_ERPM | Bytes 0-3 | int32 | 1 | RPM | 馬達電轉速 eRPM (Motor RPM × 極對數) |
-| | | | | Duty_Cycle | Bytes 4-5 | int16 | 10 | % | PWM 占空比 (-100.0% ~ 100.0%) |
-| | | | | Input_Voltage | Bytes 6-7 | int16 | 1 | V | 直流母線輸入電壓 |
-| **`0x21`** | General Data 2 | 10 ms | 8 | AC_Current | Bytes 0-1 | int16 | 10 | Apk | 交流相電流 |
-| | | | | DC_Current | Bytes 2-3 | int16 | 10 | Adc | 直流母線電流 |
-| **`0x22`** | General Data 3 | 100 ms| 8 | Controller_Temp | Bytes 0-1 | int16 | 10 | °C | 逆變器功率元件 (IGBT/MOSFET) 溫度 |
-| | | | | Motor_Temp | Bytes 2-3 | int16 | 10 | °C | 馬達內部線圈溫度 |
-| | | | | Fault_Code | Byte 4 | uint8 | 1 | Enum | 故障碼 (0x07:線路, 0x08:感知器, 0x09:CAN, 0x0A:類比) |
-| **`0x23`** | General Data 4 | 20 ms | 8 | Id_Current | Bytes 0-3 | int32 | 100 | Apk | FOC 直軸電流 Id（實際值 = Raw / 100） |
-| | | | | Iq_Current | Bytes 4-7 | int32 | 100 | Apk | FOC 交軸電流 Iq（實際值 = Raw / 100） |
-| **`0x24`** | General Data 5 | 100 ms| 8 | Throttle_Signal | Byte 0 | int8 | 1 | % | 油門踏板訊號 |
-| | | | | Brake_Signal | Byte 1 | int8 | 1 | % | 煞車踏板訊號 |
-| | | | | Digital_IOs | Byte 2 | uint8 | 1 | Bitmask| 數位 I/O 狀態 (DO1~DO4, DI1~DI4) |
-| | | | | Drive_Enable_Status | Byte 3 | uint8 | 1 | Enum | 1: Driven (使能中) |
-| | | | | Limit_Status_Bits | Bytes 4-5 | uint16| 1 | Bitmask| 系統限制與降額旗標 |
-| | | | | CAN_Map_Version | Byte 7 | uint8 | 1 | Enum | 地圖版本 (例如 25 代表 V2.5) |
-| **`0x25`** | Config & Avail AC| 100 ms| 8 | Max_AC_Current_Configured | Bytes 0-1 | int16 | 10 | Apk | DTI Tool 設定的最大 AC 電流 |
-| | | | | Max_AC_Current_Available | Bytes 2-3 | int16 | 10 | Apk | 當前可用最大 AC 電流 (降額後) |
-| | | | | Min_AC_Current_Configured | Bytes 4-5 | int16 | 10 | Apk | DTI Tool 設定的最小 AC 電流 |
-| | | | | Min_AC_Current_Available | Bytes 6-7 | int16 | 10 | Apk | 當前可用最小 AC 電流 |
-| **`0x26`** | Config & Avail DC| 100 ms| 8 | Max_DC_Current_Configured | Bytes 0-1 | int16 | 10 | Adc | DTI Tool 設定的最大 DC 電流 |
-| | | | | Max_DC_Current_Available | Bytes 2-3 | int16 | 10 | Adc | 當前可用最大 DC 電流 (降額後) |
-| | | | | Min_DC_Current_Configured | Bytes 4-5 | int16 | 10 | Adc | DTI Tool 設定的最小 DC 電流 |
-| | | | | Min_DC_Current_Available | Bytes 6-7 | int16 | 10 | Adc | 當前可用最小 DC 電流 |
+> **CANopen 匯流排共存注意**：DTI CAN2 為 DTI 自訂 11-bit 協定（非 CiA 402 CANopen）。當 Node ID 設為 `4` 時，`0x0C Drive Enable` 的 CAN ID 為 `0x184`，請避免與同匯流排上 Node ID = 4 之 CANopen 節點的 TPDO1 (`0x184`) 衝突。
 
 ---
 
-### 3. VCU 發送控制指令 (VCU Tx Commands)
+### 2. VCU 控制指令（VCU → Inverter，`0x01` ~ `0x0C`）
 
-| Packet ID | 訊息名稱 | 週期/條件 | DLC | 訊號名稱 | Byte 位址 | 型態 | Scale | 單位 | 說明 |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`0x01`** | Set AC Current | 10 ms | 2 | Target_AC_Current | Bytes 0-1 | int16 | 10 | Apk | 交流控制電流指令 |
-| **`0x02`** | Set Brake Current | 10 ms | 2 | Target_Brake_AC_Current | Bytes 0-1 | int16 | 10 | Apk | 回充煞車電流指令 |
-| **`0x03`** | Set ERPM | 10 ms | 4 | Target_ERPM | Bytes 0-3 | int32 | 1 | RPM | 轉速控制指令 |
-| **`0x05`** | Set Relative Current | 10 ms | 2 | Target_Relative_Current | Bytes 0-1 | int16 | 10 | % | 相對電流指令 (-100.0% ~ 100.0%) |
-| **`0x07`** | Set Digital Output | 事件驅動 | 1 | Digital_Output_Cmd | Byte 0 | uint8 | 1 | Bitmask| DO1~DO4 腳位控制 |
-| **`0x08`** | Set Max AC Current | 事件驅動 | 2 | Max_AC_Current_Limit | Bytes 0-1 | int16 | 10 | Apk | 動態設定最大 AC 電流保護限制 |
-| **`0x0A`** | Set Max DC Current | 事件驅動 | 2 | Max_DC_Current_Limit | Bytes 0-1 | int16 | 10 | Adc | 動態設定最大 DC 電流保護限制 |
-| **`0x0B`** | Set Max DC Brake Current| 事件驅動 | 2 | Max_DC_Brake_Limit | Bytes 0-1 | int16 | 10 | Adc | 動態設定最大 DC 回充電流限制 |
-| **`0x0C`** | Drive Enable | 事件驅動 | 1 | Drive_Enable_Cmd | Byte 0 | uint8 | 1 | Enum | 1: Enable (啟動), 0: Disable (關閉) |
+| Packet ID | SID (Node 4) | 指令名稱 | 資料區 | 型態 | Scale | 合法範圍 | 單位 | 說明 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`0x01`** | `0x024` (36) | Set AC Current | Bytes 0-1 | int16 | 10 | `-850 ~ 850` | Apk | 目標交流相電流（正/負代表扭力方向） |
+| **`0x02`** | `0x044` (68) | Set Brake Current | Bytes 0-1 | int16 | 10 | `0 ~ 850` | Apk | 回充煞車電流（**僅接受正值**） |
+| **`0x03`** | `0x064` (100) | Set ERPM | Bytes 0-3 | int32 | 1 | `-100000 ~ 100000` | ERPM | 目標電轉速（`Motor RPM × 極對數`） |
+| **`0x04`** | `0x084` (132) | Set Position | Bytes 0-1 | int16 | 10 | `0 ~ 359` | deg | 馬達位置保持（需安裝編碼器） |
+| **`0x05`** | `0x0A4` (164) | Set Relative Current | Bytes 0-1 | int16 | 10 | `-100 ~ 100` | % | 相對電流油門百分比 |
+| **`0x06`** | `0x0C4` (196) | Set Rel Brake Current | Bytes 0-1 | int16 | 10 | `0 ~ 100` | % | 相對回充煞車百分比（**僅接受正值**） |
+| **`0x07`** | `0x0E4` (228) | Set Digital Output | Byte 0 | uint8 | 1 | `bits 0..3` | Bitmask | 控制 DO1 ~ DO4（1: HIGH, 0: LOW） |
+| **`0x08`** | `0x104` (260) | Set Max AC Current | Bytes 0-1 | int16 | 10 | `0 ~ 850` | Apk | 動態最大 AC 驅動電流上限 |
+| **`0x09`** | `0x124` (292) | Set Max AC Brake Current | Bytes 0-1 | int16 | 10 | **`-850 ~ 0`** | Apk | 動態最大 AC 煞車電流上限（**必須負值**） |
+| **`0x0A`** | `0x144` (324) | Set Max DC Current | Bytes 0-1 | int16 | 10 | `0 ~ 850` | Adc | 動態最大 DC 放電電流上限（BMS 保護） |
+| **`0x0B`** | `0x164` (356) | Set Max DC Brake Current | Bytes 0-1 | int16 | 10 | **`-850 ~ 0`** | Adc | 動態最大 DC 回充電流上限（**必須負值**） |
+| **`0x0C`** | `0x184` (388) | Drive Enable | Byte 0 | uint8 | 1 | `0` 或 `1` | Enum | `1`: 允許驅動, `0`: 禁止驅動 |
+
+> 使用 `InverterController::setMaxAcBrakeCurrentLimit()` / `setMaxDcBrakeCurrentLimit()` 時，傳入正值（如 `100.0f`）或負值（如 `-100.0f`）皆會自動安全轉為負值編碼。
 
 ---
 
-## 🚀 外部程式整合指南 (Integration Guide)
+### 3. 逆變器遙測廣播（Inverter → VCU，`0x1F` ~ `0x26`）
 
-只需 `#include "dti_can/dti_can.hpp"` 即可使用所有模組。
+| Packet ID | SID (Node 4) | 訊息名稱 | 週期 | 主要訊號 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`0x1F`** | `0x3E4` (996) | General Data 6 | 20 ms | `Control_Mode` (B0), `Target_Iq` (B1-2, /10), `Motor_Position` (B3-4, /10), `isMotorStill` (B5) |
+| **`0x20`** | `0x404` (1028) | General Data 1 | 10 ms | `Real_ERPM` (B0-3), `Duty_Cycle` (B4-5, /10), `Input_Voltage` (B6-7) |
+| **`0x21`** | `0x424` (1060) | General Data 2 | 10 ms | `AC_Current` (B0-1, /10), `DC_Current` (B2-3, /10) |
+| **`0x22`** | `0x444` (1092) | General Data 3 | 100 ms | `Controller_Temp` (B0-1, /10), `Motor_Temp` (B2-3, /10), `Fault_Code` (B4, `0x00~0x0A`) |
+| **`0x23`** | `0x464` (1124) | General Data 4 | 20 ms | `Id_Current` (B0-3, /100), `Iq_Current` (B4-7, /100) |
+| **`0x24`** | `0x484` (1156) | General Data 5 | 100 ms | `Throttle` (B0), `Brake` (B1), `Digital_IOs` (B2: bits 0-3 DI1~4 / bits 4-7 DO1~4), `Drive_Enable` (B3), `Limit_Flags` (B4-5), `CAN_Map_Version` (B7) |
+| **`0x25`** | `0x4A4` (1188) | Config & Avail AC | 100 ms | `Max_AC_Configured/Available`, `Min_AC_Configured/Available` (/10 Apk) |
+| **`0x26`** | `0x4C4` (1220) | Config & Avail DC | 100 ms | `Max_DC_Configured/Available`, `Min_DC_Configured/Available` (/10 Adc) |
 
-### 1. 快速使用範例 (接收、解碼與記錄)
+---
+
+## 🔄 控制流程說明（Manual Section 4.3.2）
+
+1. **DTI CAN Tool 前置設定**：需啟用 `Enable CAN2`、`Send CAN2 Status` 與 `Drive enable via CAN2`。
+2. **開機初始化**：送出 AC/DC 電流上限（`0x08`~`0x0B`），並送出 `0x0C Drive Enable = 1`。
+3. **週期控制**：每 **10 ~ 50 ms**（需小於 Timeout 的一半）持續送出控制指令以重置逆變器軟體 Timeout。
+4. **斷線 / Timeout 恢復**：若超時，逆變器會自動切為 Free Running 並清除 Drive Enable；重新控制前必須再送一次 `0x0C Drive Enable = 1`（使用 `withDriveEnableGuard()` 會自動補送）。
+5. **安全停機 / 急停**：先送 `Set AC Current = 0 A`，再送 `Drive Enable = 0`（呼叫 `emergencyStop()` 一次完成）。
+
+---
+
+## 🚀 VCU 主程式整合範例
+
+只需 `#include "dti_can/dti_can.hpp"`：
 
 ```cpp
 #include "dti_can/dti_can.hpp"
-#include <iostream>
 
-int main() {
-    // 建立接收器 (指定逆變器 Node ID 為 0x0F，若填 0 則接收所有節點)
-    DTI::InverterReceiver receiver(0x0F);
+// 1. 建立控制器（Node ID = 4、11-bit SID、馬達極對數 = 5）
+DTI::InverterConfig cfg{};
+cfg.node_id         = 4;
+cfg.id_mode         = DTI::CanIdMode::STANDARD_11BIT;
+cfg.pole_pairs      = 5;
+cfg.comm_timeout_ms = 500;
 
-    // 建立數據記錄器 (同時寫入 Telemetry CSV 與 Raw CAN CSV)
-    DTI::Logger logger;
-    logger.start("my_car_log.csv", DTI::Logger::LogMode::BOTH);
+// 綁定 VCU 底層 CAN 發送函式（只需處理 struct CANFrame {id, dlc, data[8]}）
+DTI::InverterController inverter(cfg, [](const DTI::CANFrame& txFrame) {
+    return myVcuCanSend(txFrame.id, txFrame.data, txFrame.dlc);
+});
 
-    // 註冊故障事件回呼 (當逆變器報錯時立即觸發)
-    receiver.onFault([](DTI::FaultCode fault, const char* desc) {
-        std::cerr << "警告: 逆變器發生故障 -> " << desc << std::endl;
-    });
+// 2. 開機初始化（設定上下限 + Drive Enable；煞車限流正負值皆可，自動轉負）
+inverter.buildStartupSequence(200.0f, 100.0f, 150.0f, 50.0f);
 
-    // 當底層 CAN 驅動 (如 PCAN, SocketCAN, STM32) 收到訊框時：
-    // void onHardwareCanReceived(uint32_t id, uint8_t* data, uint8_t dlc)
-    uint32_t can_id = 0x200F; // Packet 0x20, Node 0x0F
-    uint8_t  data[8] = { 0x00, 0x00, 0x11, 0x94, 0x01, 0x90, 0x01, 0x68 }; // 4500 RPM, 40%, 360V
-    uint8_t  dlc = 8;
+// 3. CAN RX 收到封包時直接丟入
+void onCanRx(const DTI::CANFrame& rxFrame) {
+    inverter.onCanReceive(rxFrame);
+}
 
-    // 1. 餵入接收器進行解碼與狀態更新
-    receiver.processRaw(can_id, data, dlc);
+// 4. VCU 10ms 主迴圈控制
+void vcuControlLoop10ms(float targetTorqueAmps) {
+    if (!inverter.isOnline() || inverter.hasFault()) {
+        inverter.emergencyStop();
+        return;
+    }
 
-    // 2. 記錄原始封包
-    DTI::CANFrame frame{can_id, dlc, {0}};
-    std::memcpy(frame.data, data, dlc);
-    logger.logRawFrame(frame);
+    // 自動檢查是否因 Timeout 被清除 Drive Enable，需要時自動補送 0x0C
+    inverter.withDriveEnableGuard(
+        DTI::Codec::encodeSetAcCurrent(targetTorqueAmps, cfg.node_id, cfg.id_mode)
+    );
 
-    // 3. 讀取最新狀態快照 (執行緒安全)
-    DTI::InverterState state = receiver.getState();
-    std::cout << "即時轉速: " << state.erpm << " RPM, 電壓: " << state.input_voltage_v << " V\n";
-
-    // 4. 記錄當前全車聚合狀態
-    logger.logState(state);
-
-    // 5. 終端機即時儀表板輸出
-    DTI::Logger::printDashboard(state);
-
-    logger.stop();
-    return 0;
+    // 人性化讀取即時資訊
+    float rpm      = inverter.getMechanicalRpm();
+    float vdc      = inverter.getDcVoltage();
+    bool  derating = inverter.getLimits().motor_temp_limit;
+    bool  di1High  = inverter.getDigitalIO().di1;
 }
 ```
 
----
-
-### 2. VCU 指令打包發送 (Encoding)
-
-外部程式若需向逆變器下達控制命令，直接使用 `Codec::encode*` 函數即可獲得打包好的 CAN Frame：
-
-```cpp
-// 啟動逆變器使能
-DTI::CANFrame cmdEnable = DTI::Codec::encodeDriveEnable(true, 0x0F);
-// sendCanToHardware(cmdEnable.id, cmdEnable.data, cmdEnable.dlc);
-
-// 設定轉速 6000 eRPM
-DTI::CANFrame cmdSpeed = DTI::Codec::encodeSetErpm(6000, 0x0F);
-
-// 設定輸出電流 50.0 Apk
-DTI::CANFrame cmdCurrent = DTI::Codec::encodeSetAcCurrent(50.0f, 0x0F);
-
-// 設定煞車回充電流 20.0 Apk
-DTI::CANFrame cmdBrake = DTI::Codec::encodeSetBrakeCurrent(20.0f, 0x0F);
-```
+> 若不想使用 Callback，可直接不傳第二個參數建立 `DTI::InverterController inverter(cfg);`，所有控制函式皆會直接回傳 `DTI::CANFrame` 或 `std::vector<DTI::CANFrame>`，再交由你的 CAN 佇列發送。
 
 ---
 
 ## 🛠️ 編譯與測試
 
-### 使用 g++ / Makefile 直接編譯 (最簡單)
+### 使用 Makefile（g++）
 ```bash
-# 編譯並執行單元測試
+# 編譯並執行 86 項單元測試
 make test
 
-# 編譯並執行整合範例
+# 編譯並執行 VCU 整合範例
 make demo
 ```
 
@@ -197,29 +184,6 @@ make demo
 mkdir build && cd build
 cmake ..
 cmake --build .
-
-# 執行測試
 ./dti_test
 ./dti_demo
 ```
-
----
-
-## 📈 CSV 記錄檔案範例
-
-### 1. `*_telemetry.csv` (全車物理量時序記錄)
-```csv
-Timestamp_ms,Elapsed_s,Node_ID,ERPM,Input_Voltage_V,Duty_Cycle_Pct,AC_Current_Apk,DC_Current_Adc,Controller_Temp_C,Motor_Temp_C,Id_Current_Apk,Iq_Current_Apk,Target_Iq_Apk,Motor_Pos_deg,Motor_State,Throttle_Pct,Brake_Pct,Digital_IOs,Drive_Enable,Control_Mode,Fault_Code,Fault_Desc,Limit_Status_Bits,CAN_Map_Version,Max_AC_Avail_Apk,Max_DC_Avail_Adc
-257603202,0.0022,0xF,2400,379.00,25.00,38.00,19.00,38.40,45.80,1.25,37.24,40.00,36.00,ROTATING,25,0,0x01,ENABLED,SPEED,0x00,"No Fault",0x0000,25,0.00,0.00
-257603245,0.0372,0xF,2800,379.00,30.00,46.00,23.00,38.80,46.60,1.25,45.08,48.00,72.00,ROTATING,30,0,0x01,ENABLED,SPEED,0x00,"No Fault",0x0000,25,0.00,0.00
-```
-
-### 2. `*_raw.csv` (原始通訊封包記錄)
-```csv
-Timestamp_ms,Elapsed_s,CAN_ID_Hex,Packet_ID_Hex,Packet_Name,DLC,B0,B1,B2,B3,B4,B5,B6,B7
-257603202,0.0003,0x200F,0x20,"General Data 1 (0x20)",8,0x00,0x00,0x09,0x60,0x00,0xFA,0x01,0x7B
-257603202,0.0004,0x210F,0x21,"General Data 2 (0x21)",8,0x01,0x7C,0x00,0xBE,0x00,0x00,0x00,0x00
-257603202,0.0004,0x1F0F,0x1F,"General Data 6 (0x1F)",8,0x01,0x01,0x90,0x01,0x68,0x00,0x00,0x00
-```
-#   D T I _ C A N _ C o d e  
- 

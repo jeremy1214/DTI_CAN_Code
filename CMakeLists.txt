@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(DTI_CAN_Code VERSION 2.0.0 LANGUAGES CXX)
+project(DTI_CAN_Code VERSION 2.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +11,7 @@ include_directories(include)
 add_library(dti_can_core STATIC
     src/dti_codec.cpp
     src/dti_receiver.cpp
+    src/dti_controller.cpp
     src/dti_logger.cpp
 )
 
@@ -23,6 +24,7 @@ target_include_directories(dti_can_core PUBLIC
 add_library(dti_can_shared SHARED
     src/dti_codec.cpp
     src/dti_receiver.cpp
+    src/dti_controller.cpp
     src/dti_logger.cpp
 )
 target_include_directories(dti_can_shared PUBLIC

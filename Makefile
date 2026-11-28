@@ -19,7 +19,7 @@ endif
 CXX ?= g++
 CXXFLAGS ?= -std=c++17 -Wall -Wextra -O2 -Iinclude
 
-SRCS = src/dti_codec.cpp src/dti_receiver.cpp src/dti_logger.cpp
+SRCS = src/dti_codec.cpp src/dti_receiver.cpp src/dti_controller.cpp src/dti_logger.cpp
 OBJS = $(SRCS:.cpp=.o)
 
 all: $(BIN_TEST) $(BIN_DEMO)
